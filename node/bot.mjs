@@ -73,6 +73,11 @@ const NYSE_HOLIDAYS = new Set(['2027-01-01']);
 const US_FORCE_HOUR_UTC = 19;
 // Size of the forced US trade, as a share of equity.
 const US_FORCE_FRAC = 0.05;
+// A Deribit ticker older than this is stale: trade on no price, not an old one.
+const DERIBIT_MAX_AGE_MS = 120_000;
+// A Yahoo 5-minute bar older than this is stale (e.g. yesterday's close at
+// the session open, before today's first bar completes).
+const US_BAR_MAX_AGE_MS = 30 * 60 * 1000;
 // Black-Scholes inputs used ONLY to size US orders (never for the signal).
 const BS_VOL = 0.25;
 const BS_RATE = 0.04;
@@ -127,6 +132,8 @@ async function deribitMid(symbol) {
   if (!res.ok) throw new Error(`Deribit ticker HTTP ${res.status} for ${symbol}`);
   const doc = await res.json();
   const r = doc?.result ?? {};
+  const ts = Number(r.timestamp);
+  if (Number.isFinite(ts) && Date.now() - ts > DERIBIT_MAX_AGE_MS) return null;
   const bid = Number(r.best_bid_price);
   const ask = Number(r.best_ask_price);
   if (Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask > 0) return (bid + ask) / 2;
@@ -141,7 +148,9 @@ async function yahooCloses(symbol) {
   for (const host of YAHOO_HOSTS) {
     try {
       const res = await fetch(
-        `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=5m`,
+        // Two days, not one: at the 14:30 UTC open today's chart holds at
+        // most one bar, so a 1-day range cannot warm the 12-bar signal up.
+        `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}?range=2d&interval=5m`,
         { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15_000) },
       );
       if (!res.ok) throw new Error(`Yahoo ${res.status}`);
@@ -318,8 +327,8 @@ async function tradeDeribit(cfg, symbol, equity, held) {
     return;
   }
   const series = pushHistory(cfg, symbol, price);
-  console.log(`[${stamp()}] ${symbol} $${price.toFixed(2)} history=${series.length}/${WARMUP}`);
   const direction = momentumDirection(series);
+  console.log(`[${stamp()}] ${symbol} $${price.toFixed(2)} history=${series.length}/${WARMUP} direction=${direction === null ? 'warming' : direction}`);
   if (direction === null) return;
 
   const current = held.get(symbol) ?? { qty: 0, qtyText: '0' };
@@ -327,7 +336,10 @@ async function tradeDeribit(cfg, symbol, equity, held) {
   const targetValue = direction > 0 ? equity * cfg.maxPosFrac : 0;
   const heldValue = current.qty * price;
   const move = targetValue - heldValue;
-  if (Math.abs(move) < equity * MIN_MOVE_FRAC) return;
+  if (Math.abs(move) < equity * MIN_MOVE_FRAC) {
+    console.log(`[${stamp()}] ${symbol} no trade: desired move $${Math.abs(move).toFixed(2)} under 1% of equity`);
+    return;
+  }
 
   if (move > 0) {
     const qty = floorQty(move / price, rule.decimals);
@@ -386,10 +398,18 @@ async function tradeUs(cfg, equity, held) {
   const latest = bars[bars.length - 1];
   const spyPrice = latest.close;
 
+  // Never trade on a stale bar: before today's first 5-minute bar completes,
+  // the latest bar is yesterday's close, and the strike and signal must come
+  // from a live price, not that.
+  if (Date.now() - latest.t * 1000 > US_BAR_MAX_AGE_MS) {
+    console.warn(`[${stamp()}] ${cfg.usUnderlying} latest 5m bar is stale (${new Date(latest.t * 1000).toISOString()}); US tick skipped`);
+    return;
+  }
+
   if (!cfg.usSymbols) await pickUsSymbols(cfg, spyPrice);
 
-  // Seed the underlying history from the morning's 5-minute closes, then
-  // append one new bar per tick.
+  // Seed the underlying history from the last two days of 5-minute closes,
+  // then append one new bar per tick.
   const key = `US:${cfg.usUnderlying}`;
   let series = cfg.histories.get(key) ?? [];
   if (series.length === 0) {
@@ -405,10 +425,12 @@ async function tradeUs(cfg, equity, held) {
   const callHeld = held.get(cfg.usSymbols.call) ?? { qty: 0, qtyText: '0' };
   const putHeld = held.get(cfg.usSymbols.put) ?? { qty: 0, qtyText: '0' };
 
-  // Close whatever disagrees with the signal first.
+  // Close whatever disagrees with the signal first. Only an accepted order
+  // marks the window as US-filled: a refused sell must not suppress the
+  // grid-insurance trade below.
   if (direction !== null) {
     if (direction <= 0 && callHeld.qty > 0) {
-      await placeOrder(cfg, {
+      const closedCall = await placeOrder(cfg, {
         symbol: cfg.usSymbols.call,
         asset_class: 'option',
         side: 'sell',
@@ -416,10 +438,10 @@ async function tradeUs(cfg, equity, held) {
         qty: callHeld.qtyText,
         time_in_force: 'day',
       });
-      cfg.usFilled = true;
+      if (closedCall) cfg.usFilled = true;
     }
     if (direction >= 0 && putHeld.qty > 0) {
-      await placeOrder(cfg, {
+      const closedPut = await placeOrder(cfg, {
         symbol: cfg.usSymbols.put,
         asset_class: 'option',
         side: 'sell',
@@ -427,7 +449,7 @@ async function tradeUs(cfg, equity, held) {
         qty: putHeld.qtyText,
         time_in_force: 'day',
       });
-      cfg.usFilled = true;
+      if (closedPut) cfg.usFilled = true;
     }
   }
 
@@ -470,10 +492,25 @@ async function tradeUs(cfg, equity, held) {
 }
 
 async function tick(cfg) {
-  const [account, positionsDoc] = await Promise.all([
-    predictedJson(cfg.baseUrl, cfg.apiKey, '/v1/account'),
-    predictedJson(cfg.baseUrl, cfg.apiKey, '/v1/positions'),
-  ]);
+  // One retry: a transient predicted.gg blip must not lose the whole tick.
+  let account;
+  let positionsDoc;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      [account, positionsDoc] = await Promise.all([
+        predictedJson(cfg.baseUrl, cfg.apiKey, '/v1/account'),
+        predictedJson(cfg.baseUrl, cfg.apiKey, '/v1/positions'),
+      ]);
+      break;
+    } catch (err) {
+      if (attempt === 0) {
+        console.error(`[${stamp()}] account/positions fetch failed, retrying once: ${err.message}`);
+        await new Promise((r) => setTimeout(r, 5_000));
+      } else {
+        throw err;
+      }
+    }
+  }
   const equity = Number(account.equity ?? 0);
   if (!Number.isFinite(equity) || equity <= 0) {
     throw new Error('Account equity is missing or not positive');

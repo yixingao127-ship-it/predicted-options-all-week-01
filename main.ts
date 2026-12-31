@@ -40,12 +40,32 @@ for (const field of ['handle', 'order', 'receipt']) {
     process.exit(1);
   }
 }
+// The scorer's bind_file gate also needs a signed receipt and a real order
+// id, so check those here instead of handing the grader an unsigned one.
+if (typeof receipt.handle !== 'string' || !receipt.handle) {
+  console.error(`PREDICTED.json at ${SOURCE} has no usable "handle": the bind receipt is incomplete. Re-run node/bind.mjs.`);
+  process.exit(1);
+}
+if (typeof receipt.order?.id !== 'string' || !receipt.order.id) {
+  console.error(`PREDICTED.json at ${SOURCE} has no order id: the bind receipt is incomplete. Re-run node/bind.mjs.`);
+  process.exit(1);
+}
+if (typeof receipt.receipt?.signature !== 'string' || !receipt.receipt.signature) {
+  console.error(`PREDICTED.json at ${SOURCE} has no receipt signature: the bind receipt is unsigned. Re-run node/bind.mjs.`);
+  process.exit(1);
+}
 
 mkdirSync(OUTPUT_DIR, { recursive: true });
 try {
   copyFileSync(SOURCE, DEST);
-  console.log(`PREDICTED.json copied to ${DEST}`);
 } catch (err) {
   console.error(`PREDICTED.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
   process.exit(1);
 }
+// The grader runs this entrypoint twice and requires byte-identical output,
+// so verify the copy instead of trusting it.
+if (readFileSync(DEST, 'utf8') !== readFileSync(SOURCE, 'utf8')) {
+  console.error(`PREDICTED.json at ${DEST} does not match ${SOURCE} after copying: refusing to hand the grader a partial receipt.`);
+  process.exit(1);
+}
+console.log(`PREDICTED.json copied to ${DEST} (handle ${receipt.handle}, order ${receipt.order.id})`);
